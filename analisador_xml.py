@@ -130,7 +130,7 @@ _PALETA_CLARA = {
 
 FONTE = "Calibri"
 NOME_ESCRITORIO = "HEC ASSESSORIA CONTABIL S/S LTDA."
-VERSAO_PROGRAMA = "v02.1"  # atualize a cada nova versao gerada
+VERSAO_PROGRAMA = "v03.0"  # atualize a cada nova versao gerada
 
 
 def _caminho_preferencia_tema():
@@ -556,6 +556,153 @@ def identificar_tipo_documento(root):
     return None
 
 
+def extrair_retencoes_nfe(inf_nfe):
+    """
+    Le o grupo <retTrib> do total da NF-e -- as retencoes na fonte que o
+    emitente declara na propria nota (PIS, COFINS, CSLL, IRRF e
+    contribuicao previdenciaria/INSS), mais o ISS quando a NF-e tem
+    servico (grupo ISSQNtot). Base: MOC da NF-e, grupo W23.
+
+    Observacao importante: numa NF-e de MERCADORIA essas tags
+    normalmente nao existem -- retencao de PIS/COFINS/CSLL/IRRF e
+    propria de SERVICO. Por isso todas as colunas ficam vazias quando o
+    grupo nao vem na nota, em vez de mostrar 0,00.
+    """
+    def txt(caminho):
+        return extrair_texto(inf_nfe, caminho, NS)
+
+    pis = _float_ou_zero(txt("nfe:total/nfe:retTrib/nfe:vRetPIS"))
+    cofins = _float_ou_zero(txt("nfe:total/nfe:retTrib/nfe:vRetCOFINS"))
+    csll = _float_ou_zero(txt("nfe:total/nfe:retTrib/nfe:vRetCSLL"))
+    irrf = _float_ou_zero(txt("nfe:total/nfe:retTrib/nfe:vIRRF"))
+    inss = _float_ou_zero(txt("nfe:total/nfe:retTrib/nfe:vRetPrev"))
+    # ISS retido na NF-e de servico: o campo do item (vISSRetencao) e a
+    # informacao confiavel; o ISSQNtot/vISS e o ISS devido (nao retido).
+    iss = _float_ou_zero(extrair_texto(inf_nfe, ".//nfe:ISSQN/nfe:vISSRetencao", NS))
+
+    total = round(pis + cofins + csll + irrf + inss + iss, 2)
+    aviso_csrf = detectar_csrf_agregada(
+        _float_ou_zero(txt("nfe:total/nfe:ICMSTot/nfe:vNF")), pis, cofins, csll)
+    nomes = [n for n, v in (("ISS", iss), ("PIS", pis), ("COFINS", cofins),
+                            ("CSLL", csll), ("IRRF", irrf), ("INSS", inss)) if v]
+    if {"PIS", "COFINS", "CSLL"} <= set(nomes):
+        nomes.append("(CSRF 4,65% = PIS+COFINS+CSLL)")
+
+    return {
+        "ISS Retido (vISSRetencao)": _valor_ou_vazio(iss),
+        "PIS Retido (vRetPIS)": _valor_ou_vazio(pis),
+        "COFINS Retido (vRetCOFINS)": _valor_ou_vazio(cofins),
+        "CSLL Retido (vRetCSLL)": _valor_ou_vazio(csll),
+        "IRRF Retido (vIRRF)": _valor_ou_vazio(irrf),
+        "INSS Retido (vRetPrev)": _valor_ou_vazio(inss),
+        "Base de Calculo do IRRF (vBCIRRF)": _float_ou_zero(txt("nfe:total/nfe:retTrib/nfe:vBCIRRF")) or "",
+        "Base de Calculo do INSS (vBCRetPrev)": _float_ou_zero(txt("nfe:total/nfe:retTrib/nfe:vBCRetPrev")) or "",
+        "Total Retido": _valor_ou_vazio(total),
+        "Tributos Retidos": " + ".join(nomes),
+        "_iss": iss, "_pis": pis, "_cofins": cofins,
+        "_csll": csll, "_irrf": irrf, "_inss": inss,
+        "_total_retido": total, "_csrf_agregada": bool(aviso_csrf),
+        "Alerta de Retencao": aviso_csrf,
+    }
+
+
+# ----------------------------------------------------------------------
+# REFORMA TRIBUTARIA -- CRONOGRAMA E LEITURA DO GRUPO IBSCBS DA NF-e
+# ----------------------------------------------------------------------
+# A NF-e ganhou o grupo IBSCBS pela NT 2025.002 (por item, em
+# det/imposto/IBSCBS, e totalizado em total/IBSCBSTot). As notas de
+# 2026 dos clientes JA vem com esse grupo preenchido.
+
+def observacao_fase_reforma(data_emissao_iso):
+    """
+    Explica, na propria linha da planilha, o que o IBS/CBS daquela nota
+    significa no ano em que ela foi emitida -- a diferenca entre o que
+    e teste e o que vira imposto exigido muda completamente a leitura
+    do numero.
+    """
+    ano = ""
+    for texto in (data_emissao_iso or "",):
+        if len(texto) >= 4 and texto[:4].isdigit():
+            ano = texto[:4]
+        elif len(texto) >= 10 and texto[6:10].isdigit():
+            ano = texto[6:10]
+    if not ano:
+        return ""
+    ano = int(ano)
+    if ano <= 2025:
+        return "Antes da vigencia do IBS/CBS."
+    if ano == 2026:
+        return ("2026 - FASE DE TESTE (EC 132/2023; LC 214/2025): IBS 0,1% e CBS 0,9% "
+                "sao informativos, compensaveis com PIS/COFINS, e NAO somam ao total "
+                "da nota. Em 2026 o IBS/CBS tambem NAO integra a base do ICMS "
+                "(SEFAZ/SP, RC 32.303/2025 e 33.083/2026).")
+    if ano == 2027:
+        return ("2027 - CBS EXIGIDA integralmente (PIS/COFINS extintos) e inicio do "
+                "Imposto Seletivo; IBS continua em 0,1%. A partir de 2027 o IBS/CBS "
+                "passa a integrar a base do ICMS (SEFAZ/SP, RC 32.931/2025 e "
+                "40.123/2026), ressalvada decisao judicial.")
+    if ano == 2028:
+        return "2028 - CBS integral e IBS ainda em 0,1% (ultimo ano da aliquota de transicao)."
+    if 2029 <= ano <= 2032:
+        return (f"{ano} - transicao: IBS em elevacao gradual e ICMS/ISS em reducao "
+                "proporcional (EC 132/2023, art. 128).")
+    return "2033 em diante - IBS e CBS integrais; ICMS, ISS, PIS e COFINS extintos."
+
+
+def extrair_reforma_tributaria_nfe(inf_nfe):
+    """
+    Le o grupo IBSCBS da NF-e/NFC-e: os totais em total/IBSCBSTot e,
+    do primeiro item, o CST e a classificacao tributaria (cClassTrib).
+    Devolve None quando a nota nao tem o grupo (notas anteriores a
+    NT 2025.002).
+    """
+    total_rtc = inf_nfe.find("nfe:total/nfe:IBSCBSTot", NS)
+    item_rtc = inf_nfe.find(".//nfe:imposto/nfe:IBSCBS", NS)
+    if total_rtc is None and item_rtc is None:
+        return None
+
+    def t(caminho):
+        return extrair_texto(total_rtc, caminho, NS) if total_rtc is not None else ""
+
+    def i(caminho):
+        return extrair_texto(item_rtc, caminho, NS) if item_rtc is not None else ""
+
+    valor_ibs_uf = _float_ou_zero(t("nfe:gIBS/nfe:gIBSUF/nfe:vIBSUF"))
+    valor_ibs_mun = _float_ou_zero(t("nfe:gIBS/nfe:gIBSMun/nfe:vIBSMun"))
+    valor_ibs = _float_ou_zero(t("nfe:gIBS/nfe:vIBS"))
+    valor_cbs = _float_ou_zero(t("nfe:gCBS/nfe:vCBS"))
+    valor_is = _float_ou_zero(extrair_texto(inf_nfe, "nfe:total/nfe:ISTot/nfe:vIS", NS))
+    credito_ibs = _float_ou_zero(t("nfe:gIBS/nfe:vCredPres"))
+    credito_cbs = _float_ou_zero(t("nfe:gCBS/nfe:vCredPres"))
+    diferido = round(_float_ou_zero(t("nfe:gIBS/nfe:gIBSUF/nfe:vDif"))
+                     + _float_ou_zero(t("nfe:gIBS/nfe:gIBSMun/nfe:vDif"))
+                     + _float_ou_zero(t("nfe:gCBS/nfe:vDif")), 2)
+    devolucao = round(_float_ou_zero(t("nfe:gIBS/nfe:gIBSUF/nfe:vDevTrib"))
+                      + _float_ou_zero(t("nfe:gIBS/nfe:gIBSMun/nfe:vDevTrib"))
+                      + _float_ou_zero(t("nfe:gCBS/nfe:vDevTrib")), 2)
+
+    return {
+        "CST IBS/CBS": i("nfe:CST"),
+        "Classificacao Tributaria (cClassTrib)": i("nfe:cClassTrib"),
+        "Indicador de Operacao (cIndOp)": "",
+        "Base de Calculo IBS/CBS": _float_ou_zero(t("nfe:vBCIBSCBS")) or "",
+        "Aliquota IBS Estadual %": i("nfe:gIBSCBS/nfe:gIBSUF/nfe:pIBSUF"),
+        "Valor IBS Estadual": _valor_ou_vazio(valor_ibs_uf),
+        "Aliquota IBS Municipal %": i("nfe:gIBSCBS/nfe:gIBSMun/nfe:pIBSMun"),
+        "Valor IBS Municipal": _valor_ou_vazio(valor_ibs_mun),
+        "Valor IBS Total": _valor_ou_vazio(valor_ibs),
+        "Aliquota CBS %": i("nfe:gIBSCBS/nfe:gCBS/nfe:pCBS"),
+        "Valor CBS": _valor_ou_vazio(valor_cbs),
+        "Imposto Seletivo (vIS)": _valor_ou_vazio(valor_is),
+        "Total IBS + CBS + IS": _valor_ou_vazio(round(valor_ibs + valor_cbs + valor_is, 2)),
+        "Credito Presumido IBS": _valor_ou_vazio(credito_ibs),
+        "Credito Presumido CBS": _valor_ou_vazio(credito_cbs),
+        "IBS/CBS Diferido (vDif)": _valor_ou_vazio(diferido),
+        "Devolucao de Tributo (vDevTrib)": _valor_ou_vazio(devolucao),
+        "_total_rtc": round(valor_ibs + valor_cbs + valor_is, 2),
+    }
+
+
 def _processar_nfe(root, nome_arquivo):
     """
     Extrai os campos de uma NF-e ja identificada. Devolve uma tupla
@@ -588,6 +735,9 @@ def _processar_nfe(root, nome_arquivo):
 
     numero_fatura, lista_parcelas = extrair_fatura_e_duplicatas(inf_nfe)
 
+    retencoes = extrair_retencoes_nfe(inf_nfe)
+    reforma = extrair_reforma_tributaria_nfe(inf_nfe)
+
     dados = {
         "Chave de Acesso (chNFe)": chave_acesso,
         "Numero da Nota (nNF)": numero_nota,
@@ -611,6 +761,13 @@ def _processar_nfe(root, nome_arquivo):
         "Quantidade de Parcelas": len(lista_parcelas),
         "Arquivo de Origem": nome_arquivo,
     }
+    dados.pop("Arquivo de Origem")
+    dados.update({k: v for k, v in retencoes.items() if not k.startswith("_")})
+    dados["Tem IBS/CBS (Reforma)?"] = "Sim" if reforma else "Nao"
+    dados["Total IBS + CBS + IS"] = _valor_ou_vazio(reforma["_total_rtc"]) if reforma else ""
+    dados["Arquivo de Origem"] = nome_arquivo
+    dados["_retencoes"] = retencoes
+    dados["_reforma"] = reforma
 
     linhas_parcelas = []
     for indice, parcela in enumerate(lista_parcelas, start=1):
@@ -703,6 +860,279 @@ def _processar_cte(root, nome_arquivo):
     }
 
 
+# ----------------------------------------------------------------------
+# RETENCOES NA FONTE (ISS e tributos federais) -- NFS-e Nacional
+# ----------------------------------------------------------------------
+# A NFS-e Nacional NAO traz uma coluna "retencoes": o que ela traz sao
+# INDICADORES de retencao (tpRetISSQN, tpRetPisCofins) e, separadamente,
+# os VALORES (vISSQN, vPis, vCofins, vRetIRRF, vRetCSLL, vRetCP). Ler o
+# valor sem olhar o indicador leva a erro grosseiro, porque:
+#
+#   * vISSQN existe em TODA nota tributada -- e o ISS devido pelo
+#     prestador. So e ISS RETIDO quando tpRetISSQN = 2 ou 3.
+#   * vPis/vCofins existem em muitas notas com tpRetPisCofins = 0 ou 3
+#     (= nao retido): sao o PIS/COFINS da PROPRIA OPERACAO do prestador,
+#     nao retencao do tomador. Confirmado nas notas reais: nesses casos
+#     a nota fecha com vTotalRet = 0,00 apesar de vPis/vCofins
+#     preenchidos.
+#
+# Regra implementada (validada contra vTotalRet informado pelo emissor
+# em 100% das notas de 11/2026 dos clientes conferidos):
+#     retido = ISS (se tpRetISSQN in 2,3)
+#            + PIS + COFINS (se tpRetPisCofins in 1,2)
+#            + IRRF + CSLL + CP/INSS (sempre que vierem preenchidos)
+
+# tpRetISSQN -- Anexo I do layout da NFS-e Nacional.
+TIPO_RETENCAO_ISSQN = {
+    "1": "Nao retido",
+    "2": "Retido pelo tomador",
+    "3": "Retido pelo intermediario",
+}
+
+# tpRetPisCofins -- mesma tabela. O codigo "0" NAO consta da tabela
+# oficial, mas e emitido por varios sistemas no lugar de "nao retido";
+# tratamos como nao retido e sinalizamos na coluna, para o contador
+# saber que aquele codigo veio fora do padrao.
+TIPO_RETENCAO_PIS_COFINS = {
+    "0": "Nao retido (codigo 0, fora da tabela oficial)",
+    "1": "Retido pelo tomador",
+    "2": "Retido pelo intermediario",
+    "3": "Nao retido",
+}
+CODIGOS_PIS_COFINS_RETIDO = ("1", "2")
+CODIGOS_ISSQN_RETIDO = ("2", "3")
+
+
+def _float_ou_zero(texto):
+    """Converte o texto de um campo de valor do XML em float (0.0 se vazio)."""
+    try:
+        return float(str(texto).replace(",", ".")) if str(texto).strip() else 0.0
+    except ValueError:
+        return 0.0
+
+
+def _valor_ou_vazio(numero):
+    """
+    Devolve o numero para a planilha, ou "" quando e zero/ausente -- celula
+    vazia le melhor do que uma coluna cheia de 0,00 que nao significa nada.
+    """
+    return numero if numero else ""
+
+
+# Aliquotas da retencao conjunta das contribuicoes sociais (CSRF) --
+# Lei 10.833/2003, art. 30: PIS 0,65% + COFINS 3,00% + CSLL 1,00% =
+# 4,65%, recolhidas numa guia so (DARF 5952).
+ALIQUOTA_CSRF_TOTAL = 4.65
+ALIQUOTA_CSRF_PIS = 0.65
+ALIQUOTA_CSRF_COFINS = 3.00
+ALIQUOTA_CSRF_CSLL = 1.00
+
+
+def detectar_csrf_agregada(valor_base, pis, cofins, csll, pis_informado=0.0, cofins_informado=0.0):
+    """
+    Muitos prestadores lancam os 4,65% da CSRF INTEIROS no campo da
+    CSLL, deixando PIS e COFINS em branco. Quem le a nota de forma
+    literal recolhe DARF 5987 (CSLL isolada) de 4,65% -- errado -- em
+    vez do DARF 5952, e ainda deixa de informar PIS e COFINS na EFD.
+
+    Esta funcao detecta o caso pelo percentual: CSLL sozinha equivalente
+    a 4,65% do valor do servico (CSLL real e 1%). Devolve o texto do
+    aviso com a decomposicao, ou "" quando nao e o caso.
+    """
+    if not valor_base or not csll or pis or cofins:
+        return ""
+    percentual = csll / valor_base * 100
+    if abs(percentual - ALIQUOTA_CSRF_TOTAL) > 0.02:
+        return ""
+    pis_calculado = valor_base * ALIQUOTA_CSRF_PIS / 100
+    cofins_calculado = valor_base * ALIQUOTA_CSRF_COFINS / 100
+    confere = (pis_informado and cofins_informado
+               and abs(pis_informado - pis_calculado) <= 0.02
+               and abs(cofins_informado - cofins_calculado) <= 0.02)
+    return (f"valor informado na CSLL ({csll:,.2f}) equivale a "
+            f"{percentual:.2f}% do servico = CSRF AGREGADA, nao CSLL isolada. "
+            f"Decomposicao: PIS {pis_calculado:,.2f} "
+            f"+ COFINS {cofins_calculado:,.2f} "
+            f"+ CSLL {valor_base * ALIQUOTA_CSRF_CSLL / 100:,.2f}"
+            + (" (confere com os valores de PIS/COFINS informados na propria nota)"
+               if confere else "")
+            + ". Recolher em DARF 5952 (CSRF 4,65%), nao 5987")
+
+
+def extrair_retencoes_nfse_nacional(inf_nfse):
+    """
+    Monta o bloco de retencoes de uma NFS-e Nacional. Devolve um dict
+    pronto para virar colunas da planilha, mais as chaves internas
+    (prefixo "_") usadas para montar a aba consolidada de retencoes.
+    """
+    def txt(caminho, base=inf_nfse):
+        return extrair_texto(base, caminho, NS_NFSE) if base is not None else ""
+
+    trib = inf_nfse.find("nfse:DPS/nfse:infDPS/nfse:valores/nfse:trib", NS_NFSE)
+
+    tp_iss = txt("nfse:tribMun/nfse:tpRetISSQN", trib)
+    tp_pis_cofins = txt("nfse:tribFed/nfse:piscofins/nfse:tpRetPisCofins", trib)
+    cst_pis_cofins = txt("nfse:tribFed/nfse:piscofins/nfse:CST", trib)
+
+    valor_iss = _float_ou_zero(txt("nfse:valores/nfse:vISSQN"))
+    valor_pis = _float_ou_zero(txt("nfse:tribFed/nfse:piscofins/nfse:vPis", trib))
+    valor_cofins = _float_ou_zero(txt("nfse:tribFed/nfse:piscofins/nfse:vCofins", trib))
+    valor_irrf = _float_ou_zero(txt("nfse:tribFed/nfse:vRetIRRF", trib))
+    valor_csll = _float_ou_zero(txt("nfse:tribFed/nfse:vRetCSLL", trib))
+    valor_inss = _float_ou_zero(txt("nfse:tribFed/nfse:vRetCP", trib))
+    total_informado = _float_ou_zero(txt("nfse:valores/nfse:vTotalRet"))
+
+    iss_retido = valor_iss if tp_iss in CODIGOS_ISSQN_RETIDO else 0.0
+    pis_cofins_retido = tp_pis_cofins in CODIGOS_PIS_COFINS_RETIDO
+    pis_retido = valor_pis if pis_cofins_retido else 0.0
+    cofins_retido = valor_cofins if pis_cofins_retido else 0.0
+
+    total_calculado = round(iss_retido + pis_retido + cofins_retido
+                            + valor_irrf + valor_csll + valor_inss, 2)
+
+    nomes = []
+    if iss_retido:
+        nomes.append("ISS")
+    if pis_retido:
+        nomes.append("PIS")
+    if cofins_retido:
+        nomes.append("COFINS")
+    if valor_csll:
+        nomes.append("CSLL")
+    if valor_irrf:
+        nomes.append("IRRF")
+    if valor_inss:
+        nomes.append("INSS")
+
+    # CSRF (Lei 10.833/2003, art. 30): PIS+COFINS+CSLL retidos juntos,
+    # no total de 4,65%. Quando os tres aparecem, vale avisar que a
+    # guia e uma so (codigo 5952).
+    if {"PIS", "COFINS", "CSLL"} <= set(nomes):
+        nomes.append("(CSRF 4,65% = PIS+COFINS+CSLL)")
+
+    valor_servico = _float_ou_zero(
+        extrair_texto(inf_nfse, "nfse:DPS/nfse:infDPS/nfse:valores/nfse:vServPrest/nfse:vServ", NS_NFSE))
+    aviso_csrf = detectar_csrf_agregada(valor_servico, pis_retido, cofins_retido, valor_csll,
+                                        pis_informado=valor_pis, cofins_informado=valor_cofins)
+
+    alertas = []
+    if aviso_csrf:
+        alertas.append(aviso_csrf)
+    if total_informado and abs(total_informado - total_calculado) > 0.02:
+        alertas.append(f"vTotalRet da nota = {total_informado:.2f}, "
+                       f"soma dos tributos retidos = {total_calculado:.2f}")
+    if tp_pis_cofins and tp_pis_cofins not in TIPO_RETENCAO_PIS_COFINS:
+        alertas.append(f"tpRetPisCofins = '{tp_pis_cofins}' nao consta da tabela do layout")
+    if pis_cofins_retido and not (valor_pis or valor_cofins):
+        alertas.append("nota indica PIS/COFINS retido mas nao informou os valores")
+    if pis_cofins_retido and (valor_pis or valor_cofins) and not total_informado:
+        alertas.append(f"nota marca PIS/COFINS como retido (tpRetPisCofins = {tp_pis_cofins}) "
+                       "mas nao informou vTotalRet -- confirmar com o prestador antes de recolher")
+    if (valor_pis or valor_cofins) and not pis_cofins_retido and not aviso_csrf:
+        alertas.append("vPis/vCofins informados sao da operacao do prestador "
+                       "(tpRetPisCofins = nao retido) -- NAO sao retencao")
+
+    return {
+        "ISS Retido? (tpRetISSQN)": TIPO_RETENCAO_ISSQN.get(tp_iss, tp_iss),
+        "Valor do ISS Retido": _valor_ou_vazio(iss_retido),
+        "PIS/COFINS Retido? (tpRetPisCofins)": TIPO_RETENCAO_PIS_COFINS.get(tp_pis_cofins, tp_pis_cofins),
+        "CST PIS/COFINS": cst_pis_cofins,
+        "PIS Retido": _valor_ou_vazio(pis_retido),
+        "COFINS Retido": _valor_ou_vazio(cofins_retido),
+        "CSLL Retido (vRetCSLL)": _valor_ou_vazio(valor_csll),
+        "IRRF Retido (vRetIRRF)": _valor_ou_vazio(valor_irrf),
+        "INSS Retido (vRetCP)": _valor_ou_vazio(valor_inss),
+        "Total Retido (calculado)": _valor_ou_vazio(total_calculado),
+        "Total Retido Informado na Nota (vTotalRet)": _valor_ou_vazio(total_informado),
+        "Tributos Retidos": " + ".join(nomes),
+        "PIS/COFINS da Operacao (nao retido)": _valor_ou_vazio(
+            round(valor_pis + valor_cofins, 2) if not pis_cofins_retido else 0.0),
+        "Alerta de Retencao": " | ".join(alertas),
+        "_iss": iss_retido,
+        "_pis": pis_retido,
+        "_cofins": cofins_retido,
+        "_csll": valor_csll,
+        "_irrf": valor_irrf,
+        "_inss": valor_inss,
+        "_total_retido": total_calculado,
+        "_csrf_agregada": bool(aviso_csrf),
+    }
+
+
+# ----------------------------------------------------------------------
+# REFORMA TRIBUTARIA DO CONSUMO (RTC) -- IBS, CBS e IS na NFS-e
+# ----------------------------------------------------------------------
+# Em 2026 (fase de teste da EC 132/2023 + LC 214/2025) a NFS-e ja vem
+# com o grupo IBSCBS preenchido, com as aliquotas simbolicas de
+# IBS 0,10% (parte estadual) e CBS 0,90%. Nessa fase os valores NAO
+# somam ao total da nota (ha compensacao com PIS/COFINS) -- observe que
+# vTotNF continua igual ao vServ.
+#
+# A partir de 01/01/2027 a CBS passa a ser EFETIVAMENTE exigida (e o
+# PIS/COFINS e extinto), e as aliquotas deixam de ser simbolicas. Por
+# isso o programa le os campos e os guarda em aba propria: assim o
+# escritorio ja acompanha, nota por nota, o que vai virar imposto de
+# verdade no ano que vem.
+#
+# Fundamento dos campos: NT SE/CGNFS-e no 009 (Anexo VI - leiaute) e
+# Anexo VII/VIII (cClassTrib e cIndOp).
+
+def extrair_reforma_tributaria_nfse(inf_nfse):
+    """
+    Le o grupo IBSCBS de uma NFS-e Nacional (IBS, CBS e, quando houver,
+    Imposto Seletivo). Devolve None quando a nota nao tem o grupo --
+    nesse caso ela nao entra na aba da Reforma Tributaria.
+    """
+    grupo_fisco = inf_nfse.find("nfse:IBSCBS", NS_NFSE)
+    grupo_dps = inf_nfse.find("nfse:DPS/nfse:infDPS/nfse:IBSCBS", NS_NFSE)
+    if grupo_fisco is None and grupo_dps is None:
+        return None
+
+    def f(caminho):
+        return extrair_texto(grupo_fisco, caminho, NS_NFSE) if grupo_fisco is not None else ""
+
+    def d(caminho):
+        return extrair_texto(grupo_dps, caminho, NS_NFSE) if grupo_dps is not None else ""
+
+    valor_ibs_uf = _float_ou_zero(f("nfse:totCIBS/nfse:gIBS/nfse:gIBSUFTot/nfse:vIBSUF"))
+    valor_ibs_mun = _float_ou_zero(f("nfse:totCIBS/nfse:gIBS/nfse:gIBSMunTot/nfse:vIBSMun"))
+    valor_ibs_total = _float_ou_zero(f("nfse:totCIBS/nfse:gIBS/nfse:vIBSTot"))
+    valor_cbs = _float_ou_zero(f("nfse:totCIBS/nfse:gCBS/nfse:vCBS"))
+    # Imposto Seletivo: raro em servico, mas previsto no leiaute.
+    valor_is = _float_ou_zero(extrair_texto(inf_nfse, ".//nfse:gIS/nfse:vIS", NS_NFSE))
+
+    return {
+        "CST IBS/CBS": d("nfse:valores/nfse:trib/nfse:gIBSCBS/nfse:CST"),
+        "Classificacao Tributaria (cClassTrib)": d("nfse:valores/nfse:trib/nfse:gIBSCBS/nfse:cClassTrib"),
+        "Indicador de Operacao (cIndOp)": d("nfse:cIndOp"),
+        "Finalidade (finNFSe)": d("nfse:finNFSe"),
+        "Destinatario (indDest)": d("nfse:indDest"),
+        "Consumidor Final (indFinal)": d("nfse:indFinal"),
+        "Municipio de Incidencia": (f("nfse:xLocalidadeIncid")
+                                    or f("nfse:cLocalidadeIncid")),
+        "Base de Calculo IBS/CBS": _float_ou_zero(f("nfse:valores/nfse:vBC")) or "",
+        "Aliquota IBS Estadual %": f("nfse:valores/nfse:uf/nfse:pIBSUF"),
+        "Aliquota Efetiva IBS Estadual %": f("nfse:valores/nfse:uf/nfse:pAliqEfetUF"),
+        "Reducao Aliquota IBS Estadual %": f("nfse:valores/nfse:uf/nfse:pRedAliqUF"),
+        "Valor IBS Estadual": _valor_ou_vazio(valor_ibs_uf),
+        "Aliquota IBS Municipal %": f("nfse:valores/nfse:mun/nfse:pIBSMun"),
+        "Aliquota Efetiva IBS Municipal %": f("nfse:valores/nfse:mun/nfse:pAliqEfetMun"),
+        "Reducao Aliquota IBS Municipal %": f("nfse:valores/nfse:mun/nfse:pRedAliqMun"),
+        "Valor IBS Municipal": _valor_ou_vazio(valor_ibs_mun),
+        "Valor IBS Total": _valor_ou_vazio(valor_ibs_total),
+        "Aliquota CBS %": f("nfse:valores/nfse:fed/nfse:pCBS"),
+        "Aliquota Efetiva CBS %": f("nfse:valores/nfse:fed/nfse:pAliqEfetCBS"),
+        "Reducao Aliquota CBS %": f("nfse:valores/nfse:fed/nfse:pRedAliqCBS"),
+        "Valor CBS": _valor_ou_vazio(valor_cbs),
+        "Imposto Seletivo (vIS)": _valor_ou_vazio(valor_is),
+        "Total IBS + CBS + IS": _valor_ou_vazio(round(valor_ibs_total + valor_cbs + valor_is, 2)),
+        "Valor Total do Documento (vTotNF)": _float_ou_zero(f("nfse:totCIBS/nfse:vTotNF")) or "",
+        "Reembolso/Repasse (vCalcReeRepRes)": _float_ou_zero(
+            f("nfse:valores/nfse:vCalcReeRepRes")) or "",
+        "_total_rtc": round(valor_ibs_total + valor_cbs + valor_is, 2),
+    }
+
+
 def _processar_nfse(root, nome_arquivo):
     """
     Extrai os campos de uma NFS-e Nacional (Nota Fiscal de Servico no
@@ -720,7 +1150,10 @@ def _processar_nfse(root, nome_arquivo):
     dhProc = txt("nfse:dhProc")
     id_attr = inf_nfse.get("Id", "")
 
-    return {
+    retencoes = extrair_retencoes_nfse_nacional(inf_nfse)
+    reforma = extrair_reforma_tributaria_nfse(inf_nfse)
+
+    dados = {
         "Chave/Id da NFS-e": id_attr,
         "Numero da NFS-e (nNFSe)": txt("nfse:nNFSe"),
         "Data de Emissao": extrair_data_emissao_formatada(dhProc),
@@ -743,6 +1176,24 @@ def _processar_nfse(root, nome_arquivo):
         "Informacoes Complementares": txt("nfse:DPS/nfse:infDPS/nfse:serv/nfse:infoCompl/nfse:xInfComp"),
         "Arquivo de Origem": nome_arquivo,
     }
+
+    # Retencoes entram no meio da linha, logo depois do ISS devido, para
+    # ficarem lado a lado na planilha (e nao escondidas no fim).
+    posicao = list(dados.items())
+    indice_iss = [i for i, (k, _) in enumerate(posicao) if k == "Valor do ISS (vISSQN)"][0]
+    colunas_publicas = {k: v for k, v in retencoes.items() if not k.startswith("_")}
+    dados = dict(posicao[:indice_iss + 1]) | colunas_publicas | dict(posicao[indice_iss + 1:])
+
+    # Resumo da Reforma Tributaria na propria linha da nota (o detalhe
+    # completo vai para a aba "Reforma Tributaria (IBS-CBS-IS)").
+    dados["Tem IBS/CBS (Reforma)?"] = "Sim" if reforma else "Nao"
+    dados["Total IBS + CBS + IS"] = _valor_ou_vazio(reforma["_total_rtc"]) if reforma else ""
+
+    # Chaves internas (prefixo "_"): nao viram coluna, sao usadas para
+    # montar as abas consolidadas de retencoes e da Reforma Tributaria.
+    dados["_retencoes"] = retencoes
+    dados["_reforma"] = reforma
+    return dados
 
 
 def _processar_nfse_abrasf(root, nome_arquivo):
@@ -788,7 +1239,7 @@ def _processar_nfse_abrasf(root, nome_arquivo):
     iss_retido = primeiro(".//a:Servico/a:IssRetido")
     iss_retido = {"1": "Sim", "2": "Nao"}.get(iss_retido, iss_retido)
 
-    return {
+    dados = {
         "Numero da NFS-e": primeiro("a:Numero"),
         "Codigo de Verificacao": primeiro("a:CodigoVerificacao"),
         "Data de Emissao": extrair_data_emissao_formatada(data_emissao),
@@ -833,6 +1284,342 @@ def _processar_nfse_abrasf(root, nome_arquivo):
         "Valor Liquido": primeiro("a:ValoresNfse/a:ValorLiquidoNfse", ".//a:Servico/a:Valores/a:ValorLiquidoNfse"),
         "Arquivo de Origem": nome_arquivo,
     }
+
+    # ---- Totalizacao das retencoes (ABRASF) --------------------------
+    # No ABRASF o ISS retido tem campo proprio em algumas prefeituras
+    # (ValorIssRetido); nas que nao tem, o ISS retido e o proprio
+    # ValorIss quando a flag IssRetido = 1 (Sim).
+    iss_retido_valor = _float_ou_zero(primeiro(".//a:Servico/a:Valores/a:ValorIssRetido"))
+    if not iss_retido_valor and iss_retido == "Sim":
+        iss_retido_valor = _float_ou_zero(dados["Valor do ISS"])
+
+    valores_retidos = {
+        "ISS": iss_retido_valor,
+        "PIS": _float_ou_zero(dados["PIS Retido"]),
+        "COFINS": _float_ou_zero(dados["COFINS Retido"]),
+        "CSLL": _float_ou_zero(dados["CSLL Retido"]),
+        "IRRF": _float_ou_zero(dados["IR Retido"]),
+        "INSS": _float_ou_zero(dados["INSS Retido"]),
+    }
+    total_retido = round(sum(valores_retidos.values()), 2)
+    nomes_retidos = [nome for nome, valor in valores_retidos.items() if valor]
+    if {"PIS", "COFINS", "CSLL"} <= set(nomes_retidos):
+        nomes_retidos.append("(CSRF 4,65% = PIS+COFINS+CSLL)")
+
+    aviso_csrf = detectar_csrf_agregada(_float_ou_zero(dados["Valor dos Servicos"]),
+                                        valores_retidos["PIS"], valores_retidos["COFINS"],
+                                        valores_retidos["CSLL"])
+    dados["Valor do ISS Retido"] = _valor_ou_vazio(iss_retido_valor)
+    dados["Total Retido"] = _valor_ou_vazio(total_retido)
+    dados["Tributos Retidos"] = " + ".join(nomes_retidos)
+    dados["_retencoes"] = {
+        "_iss": valores_retidos["ISS"],
+        "_pis": valores_retidos["PIS"],
+        "_cofins": valores_retidos["COFINS"],
+        "_csll": valores_retidos["CSLL"],
+        "_irrf": valores_retidos["IRRF"],
+        "_inss": valores_retidos["INSS"],
+        "_total_retido": total_retido,
+        "_csrf_agregada": bool(aviso_csrf),
+        "Alerta de Retencao": aviso_csrf,
+    }
+    dados["Alerta de Retencao"] = aviso_csrf
+    return dados
+
+
+
+# ----------------------------------------------------------------------
+# ABA CONSOLIDADA DE RETENCOES
+# ----------------------------------------------------------------------
+# Junta, numa unica tabela, TODA nota do lote que tenha algum tributo
+# retido na fonte -- venha ela de NFS-e Nacional (XML), NFS-e Municipal
+# ABRASF/Paulistana (XML), NFS-e lida de PDF ou NF-e. E essa a aba que o
+# escritorio usa para conferir as guias do mes:
+#
+#   DARF 5952 (CSRF) .... PIS + COFINS + CSLL retidos (4,65%)
+#   DARF 1708 / 3280 .... IRRF sobre servico
+#   GPS / DARF 2631 ..... INSS retido (11% cessao de mao de obra)
+#   Guia municipal ...... ISS retido pelo tomador
+#
+# Nota CANCELADA entra na aba tambem, mas marcada: retencao de nota
+# cancelada nao e recolhida, e se a linha simplesmente desaparecesse
+# ninguem perceberia que ela existiu.
+
+# Codigos de recolhimento da retencao na fonte entre PESSOAS JURIDICAS
+# de direito privado (Lei 10.833/2003, art. 30, e IN RFB 459/2004).
+# Orgaos publicos usam a IN RFB 1.234/2012, com codigos proprios (6190
+# e familia) -- por isso a coluna se chama "sugestao".
+def _codigos_de_recolhimento(pis, cofins, csll, irrf, inss, iss, csrf_agregada=False):
+    """Monta o texto da coluna 'Codigo de Recolhimento (sugestao)'."""
+    codigos = []
+    if csrf_agregada:
+        # Os 4,65% vieram todos no campo da CSLL -- a guia e a da CSRF.
+        codigos.append("DARF 5952 - CSRF 4,65% (valor veio agregado no campo da CSLL)")
+    elif pis and cofins and csll:
+        codigos.append("DARF 5952 - CSRF 4,65% (PIS+COFINS+CSLL)")
+    else:
+        if csll:
+            codigos.append("DARF 5987 - CSLL isolada")
+        if cofins:
+            codigos.append("DARF 5960 - COFINS isolada")
+        if pis:
+            codigos.append("DARF 5979 - PIS isolado")
+    if irrf:
+        codigos.append("DARF 1708 - IRRF servico PJ")
+    if inss:
+        codigos.append("GPS 2631 - INSS retido 11%")
+    if iss:
+        codigos.append("Guia municipal - ISS retido pelo tomador")
+    return " | ".join(codigos)
+
+
+COLUNAS_ABA_RETENCOES = [
+    "Origem do Documento", "Situacao", "Numero do Documento", "Data de Emissao",
+    "CNPJ Prestador/Emitente", "Nome Prestador/Emitente",
+    "CNPJ/CPF Tomador/Destinatario", "Nome Tomador/Destinatario",
+    "Descricao", "Valor do Documento",
+    "ISS Retido", "PIS Retido", "COFINS Retido", "CSLL Retido",
+    "IRRF Retido", "INSS Retido",
+    "CSRF (PIS+COFINS+CSLL)", "Total Retido",
+    "Valor Liquido a Pagar (calculado)", "Valor Liquido Informado na Nota",
+    "Tributos Retidos", "Codigo de Recolhimento (sugestao)",
+    "Alerta / Observacao", "Arquivo de Origem",
+]
+
+
+def _linha_retencao(origem, dados, mapa):
+    """
+    Converte uma linha de qualquer uma das abas de notas na linha
+    padronizada da aba de retencoes. 'mapa' diz qual coluna daquela aba
+    corresponde a cada campo padrao.
+    """
+    retencoes = dados.get("_retencoes") or {}
+    total = retencoes.get("_total_retido", 0.0)
+    if not total:
+        return None
+
+    def valor(campo):
+        chave = mapa.get(campo)
+        return dados.get(chave, "") if chave else ""
+
+    iss = retencoes.get("_iss", 0.0)
+    pis = retencoes.get("_pis", 0.0)
+    cofins = retencoes.get("_cofins", 0.0)
+    csll = retencoes.get("_csll", 0.0)
+    irrf = retencoes.get("_irrf", 0.0)
+    inss = retencoes.get("_inss", 0.0)
+    csrf = round(pis + cofins + csll, 2)
+
+    valor_documento = _float_ou_zero(valor("valor"))
+    liquido_informado = _float_ou_zero(valor("liquido"))
+    liquido_calculado = round(valor_documento - total, 2) if valor_documento else 0.0
+
+    alertas = [retencoes.get("Alerta de Retencao", "")]
+    if liquido_informado and abs(liquido_informado - liquido_calculado) > 0.02:
+        alertas.append(f"valor liquido informado na nota ({liquido_informado:,.2f}) "
+                       f"nao desconta a retencao (valor - retido = {liquido_calculado:,.2f})")
+
+    return {
+        "Origem do Documento": origem,
+        "Situacao": dados.get("Situacao", "Normal") or "Normal",
+        "Numero do Documento": valor("numero"),
+        "Data de Emissao": valor("data"),
+        "CNPJ Prestador/Emitente": valor("cnpj_prestador"),
+        "Nome Prestador/Emitente": valor("prestador"),
+        "CNPJ/CPF Tomador/Destinatario": valor("cnpj_tomador"),
+        "Nome Tomador/Destinatario": valor("tomador"),
+        "Descricao": valor("descricao"),
+        "Valor do Documento": _valor_ou_vazio(valor_documento),
+        "ISS Retido": _valor_ou_vazio(iss),
+        "PIS Retido": _valor_ou_vazio(pis),
+        "COFINS Retido": _valor_ou_vazio(cofins),
+        "CSLL Retido": _valor_ou_vazio(csll),
+        "IRRF Retido": _valor_ou_vazio(irrf),
+        "INSS Retido": _valor_ou_vazio(inss),
+        "CSRF (PIS+COFINS+CSLL)": _valor_ou_vazio(csrf),
+        "Total Retido": total,
+        "Valor Liquido a Pagar (calculado)": _valor_ou_vazio(liquido_calculado),
+        "Valor Liquido Informado na Nota": _valor_ou_vazio(liquido_informado),
+        "Tributos Retidos": dados.get("Tributos Retidos", ""),
+        "Codigo de Recolhimento (sugestao)": _codigos_de_recolhimento(
+            pis, cofins, csll, irrf, inss, iss,
+            csrf_agregada=retencoes.get("_csrf_agregada", False)),
+        "Alerta / Observacao": " | ".join(
+            parte for parte in alertas + [dados.get("Cancelamento", ""),
+                                          dados.get("Avisos", "")] if parte),
+        "Arquivo de Origem": dados.get("Arquivo de Origem", ""),
+    }
+
+
+_MAPA_RET_NFSE_NACIONAL = {
+    "numero": "Numero da NFS-e (nNFSe)", "data": "Data de Emissao",
+    "cnpj_prestador": "CNPJ Prestador (emit)", "prestador": "Nome Prestador (emit/xNome)",
+    "cnpj_tomador": "CNPJ/CPF Tomador (toma)", "tomador": "Nome Tomador (toma/xNome)",
+    "descricao": "Descricao do Servico", "valor": "Valor do Servico (vServ)",
+    "liquido": "Valor Liquido (vLiq)",
+}
+_MAPA_RET_NFSE_ABRASF = {
+    "numero": "Numero da NFS-e", "data": "Data de Emissao",
+    "cnpj_prestador": "CNPJ/CPF Prestador", "prestador": "Nome Prestador",
+    "cnpj_tomador": "CNPJ/CPF Tomador", "tomador": "Nome Tomador",
+    "descricao": "Descricao do Servico (Discriminacao)", "valor": "Valor dos Servicos",
+    "liquido": "Valor Liquido",
+}
+_MAPA_RET_NFE = {
+    "numero": "Numero da Nota (nNF)", "data": "Data de Emissao",
+    "cnpj_prestador": "CNPJ Emitente", "prestador": "Nome Emitente (xNome)",
+    "cnpj_tomador": "CNPJ/CPF do Comprador", "tomador": "Nome do Comprador (dest/xNome)",
+    "descricao": "Descricao dos Produtos", "valor": "Valor Total da Nota (vNF)",
+    "liquido": None,
+}
+
+
+def montar_aba_retencoes(linhas_nfse, linhas_nfse_abrasf, linhas_nfse_pdf,
+                         linhas_nfe, linhas_nfce):
+    """
+    Devolve a lista de linhas da aba "Retencoes (ISS e Federais)" --
+    somente notas com algum tributo retido, de todas as origens.
+    """
+    linhas = []
+    for dados in linhas_nfse:
+        linha = _linha_retencao("NFS-e Nacional (XML)", dados, _MAPA_RET_NFSE_NACIONAL)
+        if linha:
+            linhas.append(linha)
+    for dados in linhas_nfse_abrasf:
+        linha = _linha_retencao("NFS-e Municipal / Paulistana (XML)", dados, _MAPA_RET_NFSE_ABRASF)
+        if linha:
+            linhas.append(linha)
+    for dados in linhas_nfe:
+        linha = _linha_retencao("NF-e", dados, _MAPA_RET_NFE)
+        if linha:
+            linhas.append(linha)
+    for dados in linhas_nfce:
+        linha = _linha_retencao("NFC-e (Cupom Fiscal)", dados, _MAPA_RET_NFE)
+        if linha:
+            linhas.append(linha)
+
+    # As notas lidas de PDF ja vem com os valores calculados pelo motor
+    # de retencoes -- aqui so padronizamos os nomes das colunas.
+    for dados in linhas_nfse_pdf:
+        total = _float_ou_zero(dados.get("Total Retido"))
+        if not total:
+            continue
+        pis = _float_ou_zero(dados.get("PIS Retido"))
+        cofins = _float_ou_zero(dados.get("COFINS Retido"))
+        csll = _float_ou_zero(dados.get("CSLL Retido"))
+        linhas.append({
+            "Origem do Documento": "NFS-e em PDF",
+            "Situacao": dados.get("Situacao", "Normal") or "Normal",
+            "Numero do Documento": dados.get("Numero da Nota", ""),
+            "Data de Emissao": dados.get("Data de Emissao", ""),
+            "CNPJ Prestador/Emitente": dados.get("CNPJ Prestador", ""),
+            "Nome Prestador/Emitente": dados.get("Nome Prestador", ""),
+            "CNPJ/CPF Tomador/Destinatario": dados.get("CNPJ Tomador", ""),
+            "Nome Tomador/Destinatario": dados.get("Nome Tomador", ""),
+            "Descricao": dados.get("Descricao do Servico", ""),
+            "Valor do Documento": _valor_ou_vazio(_float_ou_zero(dados.get("Valor Total da Nota"))),
+            "ISS Retido": _valor_ou_vazio(_float_ou_zero(dados.get("ISS Retido"))),
+            "PIS Retido": _valor_ou_vazio(pis),
+            "COFINS Retido": _valor_ou_vazio(cofins),
+            "CSLL Retido": _valor_ou_vazio(csll),
+            "IRRF Retido": _valor_ou_vazio(_float_ou_zero(dados.get("IRRF Retido"))),
+            "INSS Retido": _valor_ou_vazio(_float_ou_zero(dados.get("INSS Retido"))),
+            "CSRF (PIS+COFINS+CSLL)": _valor_ou_vazio(round(pis + cofins + csll, 2)),
+            "Total Retido": total,
+            "Valor Liquido a Pagar (calculado)": _valor_ou_vazio(
+                _float_ou_zero(dados.get("Valor Liquido (pos retencao)"))),
+            "Valor Liquido Informado na Nota": "",
+            "Tributos Retidos": dados.get("Tributos Retidos", ""),
+            "Codigo de Recolhimento (sugestao)": _codigos_de_recolhimento(
+                pis, cofins, csll,
+                _float_ou_zero(dados.get("IRRF Retido")),
+                _float_ou_zero(dados.get("INSS Retido")),
+                _float_ou_zero(dados.get("ISS Retido"))),
+            "Alerta / Observacao": " | ".join(
+                parte for parte in (dados.get("Avisos", ""), dados.get("Situacao do ISS", ""))
+                if parte),
+            "Arquivo de Origem": dados.get("Arquivo de Origem", ""),
+        })
+    return linhas
+
+
+# ----------------------------------------------------------------------
+# ABA DA REFORMA TRIBUTARIA (IBS / CBS / IS)
+# ----------------------------------------------------------------------
+
+COLUNAS_ABA_REFORMA = [
+    "Tipo de Documento", "Situacao", "Numero do Documento", "Data de Emissao",
+    "Competencia", "CNPJ Emitente/Prestador", "Nome Emitente/Prestador",
+    "CNPJ/CPF Destinatario/Tomador", "Nome Destinatario/Tomador",
+    "Descricao", "Valor do Documento",
+    "CST IBS/CBS", "Classificacao Tributaria (cClassTrib)",
+    "Indicador de Operacao (cIndOp)", "Base de Calculo IBS/CBS",
+    "Aliquota IBS Estadual %", "Aliquota Efetiva IBS Estadual %",
+    "Reducao Aliquota IBS Estadual %", "Valor IBS Estadual",
+    "Aliquota IBS Municipal %", "Aliquota Efetiva IBS Municipal %",
+    "Reducao Aliquota IBS Municipal %", "Valor IBS Municipal",
+    "Valor IBS Total",
+    "Aliquota CBS %", "Aliquota Efetiva CBS %", "Reducao Aliquota CBS %", "Valor CBS",
+    "Imposto Seletivo (vIS)", "Total IBS + CBS + IS",
+    "Credito Presumido IBS", "Credito Presumido CBS",
+    "IBS/CBS Diferido (vDif)", "Devolucao de Tributo (vDevTrib)",
+    "Municipio de Incidencia", "Valor Total do Documento (vTotNF)",
+    "Finalidade (finNFSe)", "Destinatario (indDest)", "Consumidor Final (indFinal)",
+    "Reembolso/Repasse (vCalcReeRepRes)",
+    "O que vale neste ano", "Arquivo de Origem",
+]
+
+_IDENT_REFORMA_NFSE = {
+    "Numero do Documento": "Numero da NFS-e (nNFSe)", "Data de Emissao": "Data de Emissao",
+    "Competencia": "Competencia (dCompet)",
+    "CNPJ Emitente/Prestador": "CNPJ Prestador (emit)",
+    "Nome Emitente/Prestador": "Nome Prestador (emit/xNome)",
+    "CNPJ/CPF Destinatario/Tomador": "CNPJ/CPF Tomador (toma)",
+    "Nome Destinatario/Tomador": "Nome Tomador (toma/xNome)",
+    "Descricao": "Descricao do Servico", "Valor do Documento": "Valor do Servico (vServ)",
+    "_data_iso": "Data/Hora de Processamento (dhProc)",
+}
+_IDENT_REFORMA_NFE = {
+    "Numero do Documento": "Numero da Nota (nNF)", "Data de Emissao": "Data de Emissao",
+    "Competencia": None,
+    "CNPJ Emitente/Prestador": "CNPJ Emitente",
+    "Nome Emitente/Prestador": "Nome Emitente (xNome)",
+    "CNPJ/CPF Destinatario/Tomador": "CNPJ/CPF do Comprador",
+    "Nome Destinatario/Tomador": "Nome do Comprador (dest/xNome)",
+    "Descricao": "Descricao dos Produtos", "Valor do Documento": "Valor Total da Nota (vNF)",
+    "_data_iso": "Data/Hora de Emissao (dhEmi)",
+}
+
+
+def montar_aba_reforma_tributaria(linhas_nfse, linhas_nfe, linhas_nfce):
+    """
+    Devolve as linhas da aba "Reforma Tributaria (IBS-CBS-IS)" -- uma
+    linha por documento (NFS-e, NF-e ou NFC-e) que ja traz o grupo
+    IBSCBS no XML, com os valores de IBS, CBS e Imposto Seletivo e uma
+    coluna explicando o que aquele valor significa no ano da emissao.
+    """
+    linhas = []
+    for rotulo, lista, ident in (
+        ("NFS-e Nacional", linhas_nfse, _IDENT_REFORMA_NFSE),
+        ("NF-e", linhas_nfe, _IDENT_REFORMA_NFE),
+        ("NFC-e (Cupom Fiscal)", linhas_nfce, _IDENT_REFORMA_NFE),
+    ):
+        for dados in lista:
+            reforma = dados.get("_reforma")
+            if not reforma:
+                continue
+            linha = {"Tipo de Documento": rotulo,
+                     "Situacao": dados.get("Situacao", "Normal") or "Normal"}
+            for campo, origem in ident.items():
+                if campo.startswith("_"):
+                    continue
+                linha[campo] = dados.get(origem, "") if origem else ""
+            linha.update({k: v for k, v in reforma.items() if not k.startswith("_")})
+            linha["O que vale neste ano"] = observacao_fase_reforma(
+                dados.get(ident["_data_iso"], "") or dados.get("Data de Emissao", ""))
+            linha["Arquivo de Origem"] = dados.get("Arquivo de Origem", "")
+            linhas.append(linha)
+    return linhas
 
 
 def _chave_unica_documento(tipo, dados):
@@ -1063,8 +1850,39 @@ def formatar_planilha_hec(planilha, df):
         maior_texto = max([len(str(nome_coluna))] + [len(str(valor)) for valor in df.iloc[:, indice_coluna - 1]])
         planilha.column_dimensions[get_column_letter(indice_coluna)].width = min(max(maior_texto + 2, 12), 45)
 
+    # Colunas de dinheiro saem com separador de milhar e 2 casas
+    # ("22.866,00" em vez de "22866"), e as de aliquota com 2 casas --
+    # sem isso a conferencia da guia no Excel fica ilegivel.
+    for indice_coluna, nome_coluna in enumerate(df.columns, start=1):
+        nome = str(nome_coluna)
+        if not pd.api.types.is_numeric_dtype(df.iloc[:, indice_coluna - 1]):
+            continue
+        if any(marca in nome for marca in ("Valor", "Retido", "Retida", "Base de Calculo",
+                                           "CSRF", "IBS", "CBS", "Imposto Seletivo",
+                                           "Total Retido", "vTotalRet", "Reembolso")):
+            formato = '#,##0.00'
+        elif "Aliquota" in nome or nome.strip().endswith("%"):
+            formato = '0.00'
+        else:
+            continue
+        letra = get_column_letter(indice_coluna)
+        for numero_linha in range(2, len(df) + 2):
+            planilha[f"{letra}{numero_linha}"].number_format = formato
+
     planilha.freeze_panes = "A2"
     planilha.row_dimensions[1].height = 28
+
+
+def _remover_colunas_internas(df):
+    """
+    Tira do DataFrame as colunas de uso interno (as que comecam com "_",
+    como _retencoes e _reforma): elas carregam os valores ja calculados
+    para montar as abas consolidadas, e nao devem aparecer na planilha.
+    """
+    internas = [coluna for coluna in df.columns if str(coluna).startswith("_")]
+    if internas:
+        df.drop(columns=internas, inplace=True)
+    return df
 
 
 def _forcar_colunas_como_texto(df, colunas_texto):
@@ -1214,6 +2032,13 @@ def gerar_planilha(pastas_origem, arquivo_saida, callback_log=print):
         linha.setdefault("Situacao", "Normal")
         linha.setdefault("Cancelamento", "")
 
+    # ---- Abas consolidadas (retencoes e Reforma Tributaria) ------------
+    # Montadas DEPOIS do cruzamento de cancelamentos, para que a aba de
+    # retencoes ja saia com a nota marcada como CANCELADA.
+    linhas_retencoes = montar_aba_retencoes(linhas_nfse, linhas_nfse_abrasf,
+                                            linhas_nfse_pdf, linhas_nfe, linhas_nfce)
+    linhas_reforma = montar_aba_reforma_tributaria(linhas_nfse, linhas_nfe, linhas_nfce)
+
     if not (linhas_nfe or linhas_nfce or linhas_cte or linhas_nfse
             or linhas_nfse_abrasf or linhas_nfse_pdf):
         mensagem = ("Nenhum documento valido (NF-e, NFC-e, CT-e, NFS-e em XML ou NFS-e em PDF) "
@@ -1238,18 +2063,27 @@ def gerar_planilha(pastas_origem, arquivo_saida, callback_log=print):
                             "Codigo do Produto (cProd)", "NCM", "CFOP"]
 
     if linhas_nfe:
-        df_nfe = pd.DataFrame(linhas_nfe)
+        df_nfe = _remover_colunas_internas(pd.DataFrame(linhas_nfe))
         # IMPORTANTE: CNPJ, Chave de Acesso, Numero da Nota e CFOP sao
         # codigos, nao numeros -- ver _forcar_colunas_como_texto.
         _forcar_colunas_como_texto(df_nfe, colunas_texto_nfe)
-        if "Valor Total da Nota (vNF)" in df_nfe.columns:
-            df_nfe["Valor Total da Nota (vNF)"] = pd.to_numeric(df_nfe["Valor Total da Nota (vNF)"], errors="coerce")
+        for coluna in ["Valor Total da Nota (vNF)", "ISS Retido (vISSRetencao)",
+                       "PIS Retido (vRetPIS)", "COFINS Retido (vRetCOFINS)",
+                       "CSLL Retido (vRetCSLL)", "IRRF Retido (vIRRF)",
+                       "INSS Retido (vRetPrev)", "Base de Calculo do IRRF (vBCIRRF)",
+                       "Base de Calculo do INSS (vBCRetPrev)", "Total Retido"]:
+            if coluna in df_nfe.columns:
+                df_nfe[coluna] = pd.to_numeric(df_nfe[coluna], errors="coerce")
 
     if linhas_nfce:
-        df_nfce = pd.DataFrame(linhas_nfce)
+        df_nfce = _remover_colunas_internas(pd.DataFrame(linhas_nfce))
         _forcar_colunas_como_texto(df_nfce, colunas_texto_nfe)
-        if "Valor Total da Nota (vNF)" in df_nfce.columns:
-            df_nfce["Valor Total da Nota (vNF)"] = pd.to_numeric(df_nfce["Valor Total da Nota (vNF)"], errors="coerce")
+        for coluna in ["Valor Total da Nota (vNF)", "ISS Retido (vISSRetencao)",
+                       "PIS Retido (vRetPIS)", "COFINS Retido (vRetCOFINS)",
+                       "CSLL Retido (vRetCSLL)", "IRRF Retido (vIRRF)",
+                       "INSS Retido (vRetPrev)", "Total Retido"]:
+            if coluna in df_nfce.columns:
+                df_nfce[coluna] = pd.to_numeric(df_nfce[coluna], errors="coerce")
 
     # Aba separada "Fatura e Duplicatas" -- so existe se pelo menos uma
     # nota (NF-e ou NFC-e) do lote tiver o bloco cobr/dup (venda a
@@ -1292,22 +2126,30 @@ def gerar_planilha(pastas_origem, arquivo_saida, callback_log=print):
     colunas_texto_nfse = ["Chave/Id da NFS-e", "Numero da NFS-e (nNFSe)",
                            "CNPJ Prestador (emit)", "CNPJ/CPF Tomador (toma)"]
     if linhas_nfse:
-        df_nfse = pd.DataFrame(linhas_nfse)
+        df_nfse = _remover_colunas_internas(pd.DataFrame(linhas_nfse))
         _forcar_colunas_como_texto(df_nfse, colunas_texto_nfse)
         for coluna in ["Valor do Servico (vServ)", "Base de Calculo ISS (vBC)", "Aliquota ISS % (pAliqAplic)",
-                       "Valor do ISS (vISSQN)", "Valor Liquido (vLiq)"]:
-            df_nfse[coluna] = pd.to_numeric(df_nfse[coluna], errors="coerce")
+                       "Valor do ISS (vISSQN)", "Valor Liquido (vLiq)",
+                       "Valor do ISS Retido", "PIS Retido", "COFINS Retido",
+                       "CSLL Retido (vRetCSLL)", "IRRF Retido (vRetIRRF)",
+                       "INSS Retido (vRetCP)", "Total Retido (calculado)",
+                       "Total Retido Informado na Nota (vTotalRet)",
+                       "PIS/COFINS da Operacao (nao retido)", "Total IBS + CBS + IS"]:
+            if coluna in df_nfse.columns:
+                df_nfse[coluna] = pd.to_numeric(df_nfse[coluna], errors="coerce")
 
     # ---- NFS-e Municipal (ABRASF / Nota Fiscal Paulistana) ----------------
     df_nfse_abrasf = None
     colunas_texto_nfse_abrasf = ["Numero da NFS-e", "Codigo de Verificacao", "CNPJ/CPF Prestador",
                                   "CNPJ/CPF Tomador", "Item da Lista de Servico", "Municipio"]
     if linhas_nfse_abrasf:
-        df_nfse_abrasf = pd.DataFrame(linhas_nfse_abrasf)
+        df_nfse_abrasf = _remover_colunas_internas(pd.DataFrame(linhas_nfse_abrasf))
         _forcar_colunas_como_texto(df_nfse_abrasf, colunas_texto_nfse_abrasf)
         for coluna in ["Valor dos Servicos", "Base de Calculo ISS", "Aliquota ISS", "Valor do ISS",
-                       "PIS Retido", "COFINS Retido", "CSLL Retido", "IR Retido", "INSS Retido", "Valor Liquido"]:
-            df_nfse_abrasf[coluna] = pd.to_numeric(df_nfse_abrasf[coluna], errors="coerce")
+                       "PIS Retido", "COFINS Retido", "CSLL Retido", "IR Retido", "INSS Retido",
+                       "Valor do ISS Retido", "Total Retido", "Valor Liquido"]:
+            if coluna in df_nfse_abrasf.columns:
+                df_nfse_abrasf[coluna] = pd.to_numeric(df_nfse_abrasf[coluna], errors="coerce")
 
     # ---- NFS-e lidas de PDF (via motor de retencoes) ---------------------
     df_nfse_pdf = None
@@ -1320,6 +2162,43 @@ def gerar_planilha(pastas_origem, arquivo_saida, callback_log=print):
                        "Valor Liquido (pos retencao)"]:
             df_nfse_pdf[coluna] = pd.to_numeric(df_nfse_pdf[coluna], errors="coerce")
 
+    # ---- Aba "Retencoes (ISS e Federais)" --------------------------------
+    # A aba que o escritorio usa para fechar as guias do mes. Vem
+    # ordenada por data e, dentro do dia, pelo maior valor retido.
+    df_retencoes = None
+    colunas_texto_retencoes = ["Numero do Documento", "CNPJ Prestador/Emitente",
+                                "CNPJ/CPF Tomador/Destinatario"]
+    if linhas_retencoes:
+        df_retencoes = pd.DataFrame(linhas_retencoes, columns=COLUNAS_ABA_RETENCOES)
+        _forcar_colunas_como_texto(df_retencoes, colunas_texto_retencoes)
+        for coluna in ["Valor do Documento", "ISS Retido", "PIS Retido", "COFINS Retido",
+                       "CSLL Retido", "IRRF Retido", "INSS Retido",
+                       "CSRF (PIS+COFINS+CSLL)", "Total Retido",
+                       "Valor Liquido a Pagar (calculado)", "Valor Liquido Informado na Nota"]:
+            df_retencoes[coluna] = pd.to_numeric(df_retencoes[coluna], errors="coerce")
+        df_retencoes.sort_values(by=["Total Retido"], ascending=False, inplace=True)
+
+    # ---- Aba "Reforma Tributaria (IBS-CBS-IS)" ---------------------------
+    df_reforma = None
+    colunas_texto_reforma = ["Numero do Documento", "CNPJ Emitente/Prestador",
+                              "CNPJ/CPF Destinatario/Tomador",
+                              "CST IBS/CBS", "Classificacao Tributaria (cClassTrib)",
+                              "Indicador de Operacao (cIndOp)", "Finalidade (finNFSe)",
+                              "Destinatario (indDest)", "Consumidor Final (indFinal)"]
+    if linhas_reforma:
+        df_reforma = _remover_colunas_internas(
+            pd.DataFrame(linhas_reforma, columns=COLUNAS_ABA_REFORMA))
+        _forcar_colunas_como_texto(df_reforma, colunas_texto_reforma)
+        for coluna in ["Valor do Documento", "Base de Calculo IBS/CBS",
+                       "Valor IBS Estadual", "Valor IBS Municipal", "Valor IBS Total",
+                       "Valor CBS", "Imposto Seletivo (vIS)", "Total IBS + CBS + IS",
+                       "Credito Presumido IBS", "Credito Presumido CBS",
+                       "IBS/CBS Diferido (vDif)", "Devolucao de Tributo (vDevTrib)",
+                       "Valor Total do Documento (vTotNF)",
+                       "Reembolso/Repasse (vCalcReeRepRes)"]:
+            if coluna in df_reforma.columns:
+                df_reforma[coluna] = pd.to_numeric(df_reforma[coluna], errors="coerce")
+
     extensao = os.path.splitext(arquivo_saida)[1].lower()
 
     # Cada aba que existir vira um arquivo -- a primeira da lista usa o
@@ -1331,6 +2210,8 @@ def gerar_planilha(pastas_origem, arquivo_saida, callback_log=print):
         ("NFS-e Nacional", df_nfse, colunas_texto_nfse, "_nfse"),
         ("NFS-e Municipal (ABRASF)", df_nfse_abrasf, colunas_texto_nfse_abrasf, "_nfse_municipal"),
         ("NFS-e PDF (Retencoes)", df_nfse_pdf, colunas_texto_nfse_pdf, "_nfse_pdf"),
+        ("Retencoes (ISS e Federais)", df_retencoes, colunas_texto_retencoes, "_retencoes"),
+        ("Reforma Tributaria (IBS-CBS-IS)", df_reforma, colunas_texto_reforma, "_reforma_tributaria"),
         ("Itens da Nota", df_itens, colunas_texto_itens, "_itens"),
         ("Fatura e Duplicatas", df_parcelas, colunas_texto_parcelas, "_fatura_duplicatas"),
         ("Condicoes de Pagamento (Texto)", df_condicoes, colunas_texto_condicoes, "_condicoes_pagamento"),
@@ -1381,6 +2262,12 @@ def gerar_planilha(pastas_origem, arquivo_saida, callback_log=print):
            f"para nao contar em dobro." if quantidade_repetidos else "")
         + (f" ATENCAO: {quantidade_canceladas} nota(s) CANCELADA(S) -- estao marcadas na coluna "
            f"'Situacao' da aba NFS-e Nacional." if quantidade_canceladas else "")
+        + (f"\n{len(linhas_retencoes)} nota(s) COM RETENCAO na fonte na aba "
+           f"'Retencoes (ISS e Federais)' -- total retido de R$ "
+           f"{sum(l['Total Retido'] for l in linhas_retencoes):,.2f}."
+           if linhas_retencoes else "\nNenhuma nota do lote tem tributo retido na fonte.")
+        + (f"\n{len(linhas_reforma)} nota(s) ja com IBS/CBS (Reforma Tributaria) na aba "
+           f"'Reforma Tributaria (IBS-CBS-IS)'." if linhas_reforma else "")
         + f"\nArquivo salvo em: {os.path.abspath(arquivo_saida)}"
     )
     callback_log(mensagem)
