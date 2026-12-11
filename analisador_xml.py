@@ -681,6 +681,24 @@ def extrair_reforma_tributaria_nfe(inf_nfe):
                       + _float_ou_zero(t("nfe:gIBS/nfe:gIBSMun/nfe:vDevTrib"))
                       + _float_ou_zero(t("nfe:gCBS/nfe:vDevTrib")), 2)
 
+    # Checagem do art. 13, par. 1, II, "a" da LC 87/1996 ("calculo por
+    # dentro" do ICMS). Em 2026 o IBS/CBS NAO integra a base do ICMS
+    # (SEFAZ/SP, RC 32.303/2025 e 33.083/2026); de 2027 em diante passa a
+    # integrar (RC 32.931/2025 e 40.123/2026), ressalvada decisao
+    # judicial. A conferencia aqui e apenas indiciaria: as duas bases
+    # podem divergir por motivos legitimos (reducao de base, frete,
+    # itens fora do ICMS), por isso o texto da coluna nunca afirma
+    # irregularidade -- so aponta a nota para conferencia manual.
+    base_icms = _float_ou_zero(extrair_texto(inf_nfe, "nfe:total/nfe:ICMSTot/nfe:vBC", NS))
+    base_rtc = _float_ou_zero(t("nfe:vBCIBSCBS"))
+    if not (valor_ibs + valor_cbs) or not base_icms:
+        situacao_base_icms = ""
+    elif abs(base_icms - (base_rtc + valor_ibs + valor_cbs)) <= 0.02:
+        situacao_base_icms = ("Indicio de que o IBS/CBS ENTROU na base do ICMS -- "
+                              "conferir (indevido ate 2026, devido de 2027 em diante)")
+    else:
+        situacao_base_icms = "Sem indicio de IBS/CBS na base do ICMS"
+
     return {
         "CST IBS/CBS": i("nfe:CST"),
         "Classificacao Tributaria (cClassTrib)": i("nfe:cClassTrib"),
@@ -699,6 +717,8 @@ def extrair_reforma_tributaria_nfe(inf_nfe):
         "Credito Presumido CBS": _valor_ou_vazio(credito_cbs),
         "IBS/CBS Diferido (vDif)": _valor_ou_vazio(diferido),
         "Devolucao de Tributo (vDevTrib)": _valor_ou_vazio(devolucao),
+        "Base de Calculo do ICMS (vBC)": _valor_ou_vazio(base_icms),
+        "IBS/CBS na base do ICMS (LC 87/96, art. 13)": situacao_base_icms,
         "_total_rtc": round(valor_ibs + valor_cbs + valor_is, 2),
     }
 
@@ -1563,6 +1583,7 @@ COLUNAS_ABA_REFORMA = [
     "Imposto Seletivo (vIS)", "Total IBS + CBS + IS",
     "Credito Presumido IBS", "Credito Presumido CBS",
     "IBS/CBS Diferido (vDif)", "Devolucao de Tributo (vDevTrib)",
+    "Base de Calculo do ICMS (vBC)", "IBS/CBS na base do ICMS (LC 87/96, art. 13)",
     "Municipio de Incidencia", "Valor Total do Documento (vTotNF)",
     "Finalidade (finNFSe)", "Destinatario (indDest)", "Consumidor Final (indFinal)",
     "Reembolso/Repasse (vCalcReeRepRes)",
@@ -2195,6 +2216,7 @@ def gerar_planilha(pastas_origem, arquivo_saida, callback_log=print):
                        "Credito Presumido IBS", "Credito Presumido CBS",
                        "IBS/CBS Diferido (vDif)", "Devolucao de Tributo (vDevTrib)",
                        "Valor Total do Documento (vTotNF)",
+                       "Base de Calculo do ICMS (vBC)",
                        "Reembolso/Repasse (vCalcReeRepRes)"]:
             if coluna in df_reforma.columns:
                 df_reforma[coluna] = pd.to_numeric(df_reforma[coluna], errors="coerce")
